@@ -1,25 +1,27 @@
 // Tokenized-stocks 24h race bot — agent-fun/bars-replay/v1, long only, four
-// symbols (NVDAX, QQQX, SPYX, TSLAX). Adapted from the proven single-symbol
-// BTC race core (EMA trend regime, pullback-reclaim + momentum-thrust
-// entries, ATR spike gate, hard + trailing stops, depth-capped sizing) and
-// rebuilt as a small portfolio:
+// symbols (NVDAX, QQQX, SPYX, TSLAX). Built for a market of stale 1-minute
+// pool prices where the money is in multi-hour drifts out of a base and
+// 1-minute noise triggers mostly buy tops:
 //
-//   - Per symbol: EMA(60)/EMA(240) trend, ATR(14) volatility, volatility-
-//     scaled entry thresholds and stops (SPY moves ~7x slower than NVDA on
-//     1-minute bars, so fixed percentages would misfire on both ends).
+//   - Per symbol: EMA(60)/EMA(240) trend regime (gap up, price over EMA(240),
+//     EMA(240) rising, 240-bar return positive), ATR(14) volatility.
+//   - Entries: base-range breakouts (close over the high of bars -240..-60
+//     with a real 120/240-bar gain), fresh EMA crosses with confirmed gains,
+//     and pullback reclaims inside dominant trends — always with 30-bar
+//     momentum confirmation, never chasing a vertical extension, never in
+//     an ATR spike. Only the two strongest 240-bar trends may enter.
 //   - Portfolio: at most 2 concurrent positions, strongest trend first
 //     (score = EMA gap in ATR units + 30-bar momentum in sigma units), at
-//     most one of the two index ETFs (SPYX/QQQX) at a time so the book is
-//     not one beta bet in two wrappers. Sizes ~48% then ~42% of equity,
-//     each capped by the 50% weight cap and by pool depth (~25 bps impact).
+//     most one index ETF (SPYX/QQQX) at a time. Sizes ~48%/42% of equity,
+//     capped by the 50% weight cap and by pool depth (~25 bps impact).
 //   - Exits: volatility-scaled hard stop, trailing stop (tightened once a
-//     trade is well in profit), debounced trend flip, close under EMA(240),
-//     a 25-bar fade under EMA(60), and a stale-trade time stop.
+//     trade is in profit), a scale-out of half the position at +2%, a
+//     scratch exit for trades still underwater after 40 bars, debounced
+//     trend flip, close under EMA(240), a fade under EMA(60), stale stop.
 //   - Guardrails: the race bar needs >= 20 filled trades and <= 25%
-//     drawdown. Round-trip budgets per symbol normally clear 20 fills; a
-//     late-window insurance rule adds small trend trades if the fill count
-//     is short, and a drawdown brake halves then halts new risk as equity
-//     falls from its peak.
+//     drawdown. A late-window pace check adds small trades if the fill
+//     count projects short; a drawdown brake halves then halts new risk
+//     as equity falls from its peak.
 //
 // Deterministic: pure float math on bar data, fixed iteration order. No
 // clock, no randomness, no I/O beyond the protocol lines on stdin/stdout.
@@ -29,24 +31,27 @@ import { createInterface } from 'node:readline';
 // ---------------------------------------------------------------- parameters
 const FAST_SPAN = 60;
 const SLOW_SPAN = 240;
+const REGIME_SPAN = 240;
 const ATR_SPAN = 14;
-const MIN_BARS = 90; // bars of history per symbol before it can trade
+const MIN_BARS = 130; // bars of history per symbol before it can trade
 const DIP_WINDOW = 20; // max bars under EMA(60) for a pullback reclaim
-const FADE_BARS = 25; // bars under EMA(60) while holding -> fade exit
-const BREAKOUT_BARS = 60; // close above the prior N closes -> breakout entry
-const MIN_HOLD = 30; // bars before trend exits can fire
-const STALE_BARS = 420; // time stop for a trade going nowhere
-const COOLDOWN_BARS = 20;
-const HARD_COOLDOWN_BARS = 60; // after a hard-stop exit
-const MAX_RT_PER_SYMBOL = 7;
+const FADE_BARS = 15; // bars under EMA(60) while holding (and not in profit) -> fade exit
+const BREAKOUT_BARS = 120; // close above the prior N closes -> breakout entry
+const MIN_HOLD = 60; // bars before trend exits can fire
+const STALE_BARS = 600; // time stop for a trade going nowhere
+const COOLDOWN_BARS = 60;
+const HARD_COOLDOWN_BARS = 120; // after a hard-stop exit
+const MAX_RT_PER_SYMBOL = 4;
 const MAX_POSITIONS = 2;
 const LAST_ENTRY_SEQ = 1395; // window is 1,440 bars; entries fill next open
-const PARTICIPATE_SEQ = 700; // from here, plain trend participation is allowed
+const ZGAP_MIN = 1.0; // EMA gap must exceed this many ATRs for an entry
+const RET240_MIN = 0.002; // 240-bar return floor for a tradable trend
+const RET120_BREAKOUT = 0.004; // 120-bar return a breakout entry must show
+const EXTEND_ATR = 8; // skip entries when price is this many ATRs over EMA(60)
 const INSURANCE_SEQ = 1000; // from here, pace-check the filled-trade count
 const MIN_TRADES_BAR = 20;
 const WEIGHT_FIRST = 0.48; // of equity
 const WEIGHT_SECOND = 0.42;
-const WEIGHT_PARTICIPATE = 0.3;
 const INSURANCE_NOTIONAL_USD = 15;
 const MIN_STRATEGY_NOTIONAL_USD = 25;
 const IMPACT_CAP = 0.0025; // notional <= depth * this (~25 bps impact)
@@ -130,6 +135,7 @@ interface TradeState {
   hardDist: number; // hard-stop distance as a fraction of entry
   trailDist: number; // trailing-stop distance as a fraction of peak
   insurance: boolean;
+  scaledOut: boolean; // half already sold into strength
 }
 
 class Sym {
@@ -138,12 +144,14 @@ class Sym {
   qtyScale = 8;
   fast = new Ema(FAST_SPAN);
   slow = new Ema(SLOW_SPAN);
+  regime = new Ema(REGIME_SPAN);
   atr = new Atr();
   atrRatioEma = new Ema(120); // slow average of ATR/price, for the spike gate
   closes: number[] = [];
   barsSeen = 0;
   prevGap: number | null = null;
   gapPrev: number | null = null; // gap as of the previous bar (for debounced exits)
+  gapNegBars = 0; // consecutive bars with EMA gap under zero
   barsBelowFast = 0;
   trade: TradeState | null = null;
   wasHolding = false;
@@ -160,6 +168,9 @@ class Sym {
   trigger = false;
   score = -Infinity;
   atrRatio = 0;
+  zGap = 0;
+  ret240: number | null = null;
+  slowHist: number[] = []; // EMA(240) history for the slope check
 
   constructor(symbol: string) {
     this.symbol = symbol;
@@ -187,11 +198,12 @@ class Sym {
     if (this.closes.length > 700) this.closes.shift();
     this.fast.step(c);
     this.slow.step(c);
+    this.regime.step(c);
     this.atr.step(h, l, c);
     this.trigger = false;
     this.trendUp = false;
     this.score = -Infinity;
-    if (this.fast.value === null || this.slow.value === null || this.atr.value === null) return;
+    if (this.fast.value === null || this.slow.value === null || this.regime.value === null || this.atr.value === null) return;
     this.atrRatio = this.atr.value / c;
     this.atrRatioEma.step(this.atrRatio);
 
@@ -199,8 +211,17 @@ class Sym {
     const gapPrev = this.prevGap;
     this.gapPrev = gapPrev;
     this.prevGap = gap;
-    const retLong = this.retBack(SLOW_SPAN);
-    this.trendUp = gap > 0 && c > this.slow.value && (retLong === null || retLong > 0);
+    this.gapNegBars = gap < 0 ? this.gapNegBars + 1 : 0;
+    this.slowHist.push(this.regime.value);
+    if (this.slowHist.length > 120) this.slowHist.shift();
+    const slowRising = this.slowHist.length > 60
+      ? this.regime.value > this.slowHist[this.slowHist.length - 61]
+      : true;
+    const retLong = this.retBack(REGIME_SPAN);
+    this.ret240 = retLong;
+    this.zGap = this.atr.value > 0 ? gap / this.atr.value : 0;
+    this.trendUp = gap > 0 && c > this.regime.value && slowRising
+      && (retLong === null || retLong > RET240_MIN);
 
     const belowNow = c < this.fast.value;
     let reclaim = false;
@@ -214,22 +235,36 @@ class Sym {
 
     if (!this.trendUp) return;
     const crossUp = gapPrev !== null && gapPrev <= 0 && gap > 0;
-    // Volatility-scaled momentum thrust: 30-bar move beyond ~1.1 sigma30.
     const sigma30 = (this.atrRatio * Math.sqrt(30)) / 1.4;
     const ret30 = this.retBack(30);
-    const thrust = c > this.fast.value && ret30 !== null && ret30 > Math.max(0.0007, 1.1 * sigma30);
-    // Breakout: close above every prior close of the last BREAKOUT_BARS bars.
+    const ret120 = this.retBack(120);
+    // Breakout: close above the base range high (the highest close from 240
+    // to 60 bars back), with a real 120-bar gain behind it. This is the
+    // primary entry: on these stale-pool series the money is in multi-hour
+    // drifts out of a base, and 1-minute reclaim/thrust triggers mostly buy
+    // noise. A rolling-high test would miss gradual breakouts, so the base
+    // excludes the most recent 60 bars.
     let breakout = false;
-    if (c > this.fast.value && this.closes.length > BREAKOUT_BARS) {
-      breakout = true;
-      for (let i = this.closes.length - 1 - BREAKOUT_BARS; i < this.closes.length - 1; i++) {
-        if (this.closes[i] >= c) { breakout = false; break; }
+    const breakoutBar = this.zGap >= 2.5 ? 0.003 : RET120_BREAKOUT;
+    const strengthOk = (ret120 !== null && ret120 > breakoutBar)
+      || (this.ret240 !== null && this.ret240 > 0.005 && ret120 !== null && ret120 > 0.002);
+    if (c > this.fast.value && strengthOk && this.closes.length > 240) {
+      let baseHigh = 0;
+      for (let i = this.closes.length - 241; i < this.closes.length - 60; i++) {
+        if (this.closes[i] > baseHigh) baseHigh = this.closes[i];
       }
+      breakout = baseHigh > 0 && c > baseHigh * 1.0005;
     }
-    this.trigger = crossUp || reclaim || thrust || breakout;
-    const zGap = this.atr.value > 0 ? gap / this.atr.value : 0;
+    // Cross entry: a fresh EMA cross with a confirmed 120-bar gain.
+    const crossEntry = crossUp && ret120 !== null && ret120 > 0.003;
+    // Strong-trend pullback reclaim: only inside a dominant trend.
+    const strongReclaim = reclaim && this.zGap >= 3 && ret120 !== null && ret120 > 0.004;
+    // Entries must not chase a vertical extension.
+    const extended = this.atr.value > 0 && c > this.fast.value + EXTEND_ATR * this.atr.value;
+    const momentumOk = ret30 !== null && ret30 > 0;
+    this.trigger = (breakout || crossEntry || strongReclaim) && momentumOk && !extended;
     const zMom = ret30 !== null && sigma30 > 0 ? ret30 / sigma30 : 0;
-    this.score = zGap + 0.5 * zMom;
+    this.score = this.zGap + 0.5 * zMom;
   }
 
   /** Spike gate: skip entries when the bar range is extreme for this symbol. */
@@ -308,7 +343,7 @@ function decide(batch: Batch): Order[] {
       continue;
     }
     s.wasHolding = true;
-    if (!s.hasBar || s.fast.value === null || s.slow.value === null) continue;
+    if (!s.hasBar || s.fast.value === null || s.slow.value === null || s.regime.value === null) continue;
     const c = s.close;
     if (s.trade === null) {
       const qty = BigInt(pos.qty);
@@ -318,16 +353,29 @@ function decide(batch: Batch): Order[] {
         entryPrice: perUnit > 0 ? perUnit : c,
         entrySeq: batch.seq,
         peakClose: c,
-        hardDist: clamp(9 * s.atrRatio, 0.004, 0.012),
-        trailDist: clamp(13 * s.atrRatio, 0.005, 0.018),
+        hardDist: clamp(20 * s.atrRatio, 0.012, 0.02),
+        trailDist: clamp(28 * s.atrRatio, 0.016, 0.028),
         insurance: false,
+        scaledOut: false,
       };
     }
     const t = s.trade;
     if (c > t.peakClose) t.peakClose = c;
     const held = batch.seq - t.entrySeq;
     const gain = c / t.entryPrice - 1;
-    const trail = gain >= 2.5 * t.hardDist ? t.trailDist * 0.65 : t.trailDist;
+    const trail = gain >= 2 * t.hardDist ? t.trailDist * 0.35
+      : gain >= 0.01 ? t.trailDist * 0.45
+      : t.trailDist;
+    // Scale out: sell half into strength once, trail the rest tighter.
+    if (!t.insurance && !t.scaledOut && gain >= 0.02 && s.pendingSellId === null) {
+      t.scaledOut = true;
+      orderSeq++;
+      const id = 'p' + orderSeq;
+      s.pendingSellId = id;
+      const half = (BigInt(pos.qty) / 2n).toString();
+      orders.push({ side: 'sell', client_id: id, symbol: s.symbol, qty: half, max_slippage_bps: TRAIL_EXIT_SLIP_BPS });
+      continue;
+    }
     const gap = s.fast.value - s.slow.value;
     let exitSlip: number | null = null;
     let hard = false;
@@ -338,11 +386,15 @@ function decide(batch: Batch): Order[] {
       exitSlip = TRAIL_EXIT_SLIP_BPS;
     } else if (t.insurance && held >= 10) {
       exitSlip = TREND_EXIT_SLIP_BPS;
-    } else if (held >= MIN_HOLD && gap < 0 && s.gapPrev !== null && s.gapPrev < 0) {
+    } else if (held >= MIN_HOLD && s.gapNegBars >= 8) {
       exitSlip = TREND_EXIT_SLIP_BPS;
-    } else if (held >= MIN_HOLD && c < s.slow.value) {
+    } else if (held >= MIN_HOLD && c < s.regime.value) {
       exitSlip = TREND_EXIT_SLIP_BPS;
-    } else if (held >= MIN_HOLD && s.barsBelowFast >= FADE_BARS) {
+    } else if (held >= 40 && gain <= -0.0025) {
+      // Scratch exit: a trade still underwater after 40 bars is wrong; cut it
+      // before the slower fade/trend exits bleed more.
+      exitSlip = TREND_EXIT_SLIP_BPS;
+    } else if (held >= MIN_HOLD && s.barsBelowFast >= FADE_BARS && gain < 0.002) {
       exitSlip = TREND_EXIT_SLIP_BPS;
     } else if (held >= STALE_BARS && gain < 0.001) {
       exitSlip = TREND_EXIT_SLIP_BPS;
@@ -369,16 +421,20 @@ function decide(batch: Batch): Order[] {
 
   interface Cand { s: Sym; weight: number; insurance: boolean }
   const cands: Cand[] = [];
+  // Relative strength: only the two strongest 240-bar trends may enter.
+  const ranked240 = [...syms.values()]
+    .filter((s) => s.ret240 !== null)
+    .sort((a, b) => ((b.ret240 ?? -Infinity) - (a.ret240 ?? -Infinity)) || (a.symbol < b.symbol ? -1 : 1));
+  const top2 = new Set(ranked240.slice(0, 2).map((s) => s.symbol));
   for (const s of syms.values()) {
     if (!s.hasBar || s.barsSeen < MIN_BARS) continue;
     if (positionOf(batch, s.symbol) !== null || s.pendingBuyId !== null) continue;
     if (batch.seq < s.cooldownUntil) continue;
     if (s.roundTrips >= MAX_RT_PER_SYMBOL) continue;
     if (!s.trendUp || s.spiking()) continue;
-    if (s.trigger) {
+    if (ranked240.length >= 3 && !top2.has(s.symbol)) continue;
+    if (s.trigger && s.zGap >= ZGAP_MIN) {
       cands.push({ s, weight: 0, insurance: false });
-    } else if (batch.seq >= PARTICIPATE_SEQ && s.close > (s.fast.value ?? Infinity) && s.score > 2) {
-      cands.push({ s, weight: WEIGHT_PARTICIPATE, insurance: false });
     }
   }
   cands.sort((a, b) => (b.s.score - a.s.score) || (a.s.symbol < b.s.symbol ? -1 : 1));
@@ -388,7 +444,8 @@ function decide(batch: Batch): Order[] {
     if (halted) break;
     const s = cand.s;
     if (INDEX_GROUP.has(s.symbol) && indexHeld) continue;
-    const weight = (cand.weight > 0 ? cand.weight : slotsUsed === 0 ? WEIGHT_FIRST : WEIGHT_SECOND) * sizeScale;
+    const baseWeight = s.score >= 1.8 ? WEIGHT_FIRST : slotsUsed === 0 ? WEIGHT_FIRST : WEIGHT_SECOND;
+    const weight = (cand.weight > 0 ? cand.weight : baseWeight) * sizeScale;
     let notional = BigInt(Math.floor(equityF * weight));
     if (s.depth > 0n) {
       const depthCap = BigInt(Math.floor(Number(s.depth) * IMPACT_CAP));
@@ -448,6 +505,7 @@ function decide(batch: Batch): Order[] {
           hardDist: clamp(9 * s.atrRatio, 0.004, 0.012),
           trailDist: clamp(13 * s.atrRatio, 0.005, 0.018),
           insurance: true,
+          scaledOut: true,
         };
         cashLeft -= notional;
         orders.push({ side: 'buy', client_id: id, symbol: s.symbol, notional_quote_units: notional.toString(), max_slippage_bps: ENTRY_SLIP_BPS });
